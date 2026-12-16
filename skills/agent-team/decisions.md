@@ -1,5 +1,10 @@
 # agent-team — decision record
 
+> Historical context only. These entries describe one installation and are not current
+> permissions, shipped fixtures, measured coverage or authorization to publish, land locally,
+> resume tasks, or change permissions. The current owner and live project policy control.
+> Follow SKILL.md when older behavior differs.
+
 History and rationale moved out of SKILL.md (2026-10-01 review: dated notes in the prompt are
 read as instructions on every run). The Lead reads this only when a decision is questioned.
 

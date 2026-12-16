@@ -10,7 +10,8 @@ tolerance, coordinate model or the core method as a design question.
 1. **Analyst (`team-analyst-high`, Fable · high) — criteria + design contract.** Delivers the
    acceptance criteria and a short design contract, not a line-by-line recipe: goal, behavior to
    preserve, chosen method + why, numerical tolerances, likely files (not binding), open
-   decisions. Its read-only spike tries to refute the assumptions the method rests on
+   decisions. The Analyst uses only Read/Glob/Grep. It sends any measurement request to
+   the Lead; the Developer prepares code and the Helper runs it in isolation. Its read-only review tries to refute the assumptions the method rests on
    (counter-examples, boundary cases, tolerance behavior) and states what a small measurement does
    not prove. It gives the acceptance tests' expected values from an independent calculation or
    hand-checkable examples, with their source (the worst risk is one wrong assumption entering

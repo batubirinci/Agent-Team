@@ -1,48 +1,31 @@
 #!/usr/bin/env python3
-"""Run a list of source mutants against one worktree, one test run per mutant.
+"""Run mutation checks in a CLEAN DISPOSABLE worktree, with a trusted local test reporter.
 
 Usage:
   python3 mutate.py --worktree <abs path> --list <mutants.json> --log <log file>
-                    --cmd "<test command, {wt} = worktree>" [--jobs N]
+                    --cmd "<test command, {wt} = worker>" [--jobs N] [--timeout seconds]
                     [--fail-re REGEX] [--rm <relative path>]... [--raw-dir DIR] [id ...]
-  python3 mutate.py --self-check      (temp git repo, no network, a few seconds; exit 0 = all hold)
+  python3 mutate.py --self-check   (offline synthetic repository)
 
-List: JSON array of {"id": str, "edits": [{"file": rel path, "find": str,
-"replace": str, "count": int}], "want": str}. `want` is a substring of the fail line the mutant
-should trip. Stdlib only.
+Plan: nonempty JSON list of {"id": str, "edits": [{"file": rel path, "find": str,
+"replace": str, "count": positive int}], "want": exact test id, "want_error": assertion code}.
+The same command runs first on the clean candidate in EACH worker and then after each edit.
+The reporter must emit exactly one line: MUTATION_V1 followed by a space and one JSON object:
+  {"passed":["test1"],"failed":[{"test":"test2","kind":"assertion","error":"BAD_SUM"}]}
+Use a trusted adapter outside the mutable sources; never use untrusted project output as proof.
+See README for the contract, migration from plain text diagnostics and host isolation requirements.
 
-Contract (each item has a --self-check case):
- 1. Refused with exit 2 before anything runs or is touched: a --worktree that is relative, not a
-    git work tree, not its top level, or dirty; a leftover <worktree>-mjob<k>; an id that is not
-    [A-Za-z0-9._-]+, is . or .., or is listed twice; an unknown id argument; an edit file that is
-    absolute or resolves outside the worktree (symlinks resolved); an --rm path that is absolute,
-    names . / .. / nothing, or whose parent resolves outside the worktree.
- 2. Each mutant: every `find` must occur exactly `count` times in the original file, else
-    `<id>: PATTERN COUNT WRONG` and nothing is written or run. Else the edits are written, the test
-    command runs with stdout+stderr to a temporary file (no pipe, output of any size is kept).
- 3. Cleanup after every mutant: each file actually written is put back byte-exact; a restore never
-    writes through a symlink or to a path that now resolves elsewhere (that is a restore failure).
-    Then each --rm entry is removed itself (a symlink as a link, never its target; a file only, not
-    a directory), its parent re-checked inside the worktree at each removal.
- 4. One result line per id, written after cleanup. Classes:
-      KILLED        a fail line (--fail-re, default `^\\(fail\\)`, the bun / `claude plugin test`
-                    format) contains `want`
-      KILLED-OTHER  fail lines, none contains `want`
-      SURVIVED      exit 0, no fail lines
-      UNPARSED      exit != 0 without fail lines (crash or harness error, not a survivor)
-      TIMEOUT       the run passed 600 s
-      PATTERN COUNT WRONG  see 2
-      ERROR         the tool failed on this mutant (missing file, command cannot start, a cleanup
-                    failure — the line keeps the result from before cleanup); the worker goes on
- 5. A restore failure stops that worker: each remaining id of its share gets
-    `<id>: ERROR; not run: tree not restored`. Exit 1 when any ERROR happened.
- 6. --jobs N (default min(4, mutants to run)): N detached worktrees <worktree>-mjob<k> of HEAD,
-    mutants split round-robin, run in parallel; each removed after the run if clean (else kept and
-    logged). --jobs 1 runs in the given worktree. The last line counts each class.
- 7. --raw-dir DIR: each mutant's exit code and full test output go to DIR/<id>.txt.
+A KILLED needs a passing baseline, the same complete test inventory, exit 1, and just the
+intended assertion failure. Other outcomes block: KILLED-OTHER, SURVIVED, UNPARSED, ERROR,
+TIMEOUT, PATTERN COUNT WRONG or UNVERIFIED (no structured evidence or no expected error).
+Final stdout line: JSON. Require BOTH exit 0 and status PASS for the current run and HEAD;
+exit 2 = invalid input, 1 = incomplete or non-passing, 128 + signal = interrupted.
+No summary also means BLOCKED. This is a measurement, never authorization to publish.
 """
 import argparse
+import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -55,10 +38,81 @@ import tempfile
 import threading
 import time
 
-CRASH = re.compile(r"TypeError|ReferenceError|SyntaxError")
+CRASH = re.compile(r"\b(?:(?!Assertion(?:Error|Exception)\b)(?-i:\w+(?:Error|Exception))|"
+                   r"Traceback|Segmentation fault|(?-i:SIG[A-Z]+)|panic|crash(?:ed)?|"
+                   r"uncaught|fatal|unhandled (?:exception|rejection)|timed out)\b", re.IGNORECASE)
 TIMEOUT_S = 600
-CLASSES = ("KILLED", "KILLED-OTHER", "SURVIVED", "UNPARSED", "PATTERN COUNT WRONG", "ERROR", "TIMEOUT")
+CLASSES = ("KILLED", "KILLED-OTHER", "SURVIVED", "UNPARSED", "PATTERN COUNT WRONG",
+           "ERROR", "TIMEOUT", "UNVERIFIED")
 ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+REPORT_PREFIX = "MUTATION_V1 "
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON member")
+    return obj
+
+
+def label(value):
+    return isinstance(value, str) and value and value == value.strip() and value.isprintable()
+
+
+def parse_report(lines):
+    """None = text-only diagnostic; malformed/duplicate evidence is an error, not text."""
+    records = [line[len(REPORT_PREFIX):] for line in lines if line.startswith(REPORT_PREFIX)]
+    if not records:
+        return None
+    if len(records) != 1:
+        raise ValueError("expected one result record")
+    report = json.loads(records[0], object_pairs_hook=unique_object)
+    if (not isinstance(report, dict) or set(report) != {"passed", "failed"}
+            or not all(isinstance(items, list) for items in report.values())):
+        raise ValueError("invalid test record")
+    ids = list(report["passed"])
+    for failure in report["failed"]:
+        if (not isinstance(failure, dict) or set(failure) != {"test", "kind", "error"}
+                or failure["kind"] != "assertion" or not label(failure["error"])):
+            raise ValueError("invalid failure or non-assertion error")
+        ids.append(failure["test"])
+    if not ids or not all(map(label, ids)) or len(ids) != len(set(ids)):
+        raise ValueError("missing or duplicate test identity")
+    return set(ids), report["failed"]
+
+
+def classify(run, fail_re, mutant=None, baseline=None):
+    """Classify one completed run. A baseline also returns its observed test inventory."""
+    rc, txt, timed_out, _ = run
+    if timed_out:
+        return "TIMEOUT", None
+    lines = txt.splitlines()
+    diagnostics = [line for line in lines if not line.startswith(REPORT_PREFIX)]
+    fails = [line for line in diagnostics if fail_re.search(line)]
+    if rc not in (0, 1) or any(CRASH.search(line) for line in diagnostics):
+        return "UNPARSED", None
+    try:
+        report = parse_report(lines)
+    except (ValueError, RecursionError):
+        return "UNPARSED", None
+    if mutant is None:
+        if rc or fails or (report and report[1]):
+            return "ERROR", None
+        return ("PASS", report[0]) if report else ("UNVERIFIED", None)
+    if report is None or baseline is None or not mutant.get("want_error"):
+        return "UNVERIFIED", None
+    inventory, failures = report
+    if inventory != baseline or rc != int(bool(failures)):
+        return "UNPARSED", None
+    if not failures:
+        return ("UNPARSED" if fails else "SURVIVED"), None
+    expected = {"test": mutant["want"], "kind": "assertion", "error": mutant["want_error"]}
+    if failures != [expected]:
+        return "KILLED-OTHER", None
+    # Structured evidence is mandatory. Additional legacy diagnostics must not contradict it.
+    if fails and fails != ["(fail) " + mutant["want"]]:
+        return "UNPARSED", None
+    return "KILLED", None
 
 
 def read_text(path):
@@ -98,61 +152,76 @@ def rm_target(wt, rel):
 
 
 def git_out(wt, *args):
-    return subprocess.run(["git", "-C", wt, *args], capture_output=True, text=True).stdout
+    return subprocess.run(["git", "-C", wt, *args], check=True, capture_output=True, text=True).stdout
 
 
-def test_mutant(wt, m, a, cmd, fail_re, stop, procs, originals, written):
-    """Apply one mutant and run the test; -> its result line and class, or (None, None) when
-    stopped by a signal. Fills `written` before each write so cleanup knows what to restore."""
-    mid, want = m["id"], m.get("want", "")
-    for e in m["edits"]:
-        p = inside(wt, e["file"])
-        if p not in originals:
-            originals[p] = (e["file"], read_text(p))
-    if any(originals[inside(wt, e["file"])][1].count(e["find"]) != e["count"] for e in m["edits"]):
-        return f"{mid}: PATTERN COUNT WRONG", "PATTERN COUNT WRONG"
-    cur = {p: text for p, (_, text) in originals.items()}
-    for e in m["edits"]:
-        p = inside(wt, e["file"])
-        cur[p] = cur[p].replace(e["find"], e["replace"])
-    for p, text in cur.items():
-        written[p] = originals[p]
-        write_text(p, text)
-    with tempfile.TemporaryFile() as of:  # a regular file: no pipe, no size cut
-        proc = subprocess.Popen(cmd, stdout=of, stderr=subprocess.STDOUT, start_new_session=True)
+def check_tree(wt, head):
+    if (os.path.realpath(git_out(wt, "rev-parse", "--show-toplevel").strip()) != os.path.realpath(wt)
+            or git_out(wt, "rev-parse", "HEAD").strip() != head
+            or git_out(wt, "status", "--short", "--untracked-files=all").strip()):
+        raise ValueError("wrong, moved or dirty worktree")
+
+
+def execute(wt, cmd, timeout, raw_path, stop, procs):
+    """Keep byte-exact output, including on timeouts. Never interpret cmd as shell source."""
+    if stop.is_set():
+        raise InterruptedError("stopped")
+    with tempfile.TemporaryFile() as of:
+        proc = subprocess.Popen(cmd, cwd=wt, stdin=subprocess.DEVNULL, stdout=of,
+                                stderr=subprocess.STDOUT, start_new_session=True)
         procs.add(proc)
+        timed_out = False
         try:
-            proc.wait(timeout=TIMEOUT_S)
+            if stop.is_set():
+                os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
+            except ProcessLookupError:
                 pass
             proc.wait()
-            return f"{mid}: TIMEOUT; exit none; 0 failed; want {want}; got ; crash-lines no", "TIMEOUT"
         finally:
             procs.discard(proc)
         of.seek(0)
-        txt = of.read().decode("utf-8", "replace")
-    if stop.is_set():
-        return None, None
-    rc = proc.returncode
-    if a.raw_dir:
-        os.makedirs(a.raw_dir, exist_ok=True)
-        with open(os.path.join(a.raw_dir, mid + ".txt"), "w", encoding="utf-8") as rf:
-            rf.write(f"exit {rc}\n{txt}")
-    lines = txt.splitlines()
-    fails = [l for l in lines if fail_re.search(l)]
-    names = [l.strip()[:60].replace(",", ";") for l in fails][:3]
-    crash = any(CRASH.search(l) for l in lines)
-    if fails:
-        res = "KILLED" if any(want in l for l in fails) else "KILLED-OTHER"
-    elif rc != 0:
-        res = "UNPARSED"  # failed run with no fail lines: not a surviving mutant
-    else:
-        res = "SURVIVED"
-    return (f"{mid}: {res}; exit {rc}; {len(fails)} failed; want {want}; "
-            f"got {','.join(names)}; crash-lines {'yes' if crash else 'no'}"), res
+        data = of.read()
+    header = f"exit {proc.returncode}\n".encode()
+    with open(raw_path, "xb") as rf:
+        rf.write(header)
+        rf.write(data)
+    digest = hashlib.sha256(header)
+    digest.update(data)
+    return proc.returncode, data.decode("utf-8", "strict"), timed_out, digest.hexdigest()
+
+
+def test_mutant(wt, m, a, cmd, fail_re, stop, procs, originals, written, baseline, result):
+    """Keep originals and record writes before performing them so partial edits are restored."""
+    mid, want = m["id"], m["want"]
+    for e in m["edits"]:
+        p = inside(wt, e["file"])
+        if p not in originals:
+            git_out(wt, "--literal-pathspecs", "ls-files", "--error-unmatch", "--", os.path.relpath(p, wt))
+            if not os.path.isfile(p):
+                raise ValueError("expected a tracked regular file")
+            originals[p] = (e["file"], read_text(p))
+    cur = {p: text for p, (_, text) in originals.items()}
+    for e in m["edits"]:
+        p = inside(wt, e["file"])
+        if (originals[p][1].count(e["find"]) != e["count"]
+                or cur[p].count(e["find"]) != e["count"]):
+            return f"{mid}: PATTERN COUNT WRONG", "PATTERN COUNT WRONG"
+        cur[p] = cur[p].replace(e["find"], e["replace"])
+    if all(originals[p][1] == text for p, text in cur.items()):
+        raise ValueError("no effective mutation")
+    for p, text in cur.items():
+        written[p] = originals[p]
+        write_text(p, text)
+    raw_path = os.path.join(a.raw_dir, mid + ".txt")
+    run = execute(wt, cmd, a.timeout, raw_path, stop, procs)
+    result.update(raw=raw_path, exit=run[0], sha256=run[3])
+    cls, _ = classify(run, fail_re, m, baseline)
+    return f"{mid}: {cls}; exit {run[0]}; want {want}; raw {raw_path}", cls
 
 
 def restore(wt, p, rel, text):
@@ -164,14 +233,26 @@ def restore(wt, p, rel, text):
         write_text(p, text)
 
 
-def run_one(wt, m, a, rm_paths, cmd, fail_re, stop, procs):
-    """One mutant, cleaned up -> (result line or None, class, tree restored?)."""
+def cleanup(wt, rm_paths):
+    errors = []
+    for rp in rm_paths:
+        try:
+            fp = rm_target(wt, rp)
+            if os.path.lexists(fp):
+                os.remove(fp)
+        except (OSError, ValueError) as ex:
+            errors.append(f"rm {rp} failed: {ex}")
+    return errors
+
+
+def run_one(wt, m, a, cmd, fail_re, stop, procs, baseline, result):
+    """One mutant, cleaned up -> (result line, class, tree restored?)."""
     mid = m["id"]
     originals, written, errs = {}, {}, []
-    line = cls = None
     try:
-        line, cls = test_mutant(wt, m, a, cmd, fail_re, stop, procs, originals, written)
-    except Exception as ex:  # one bad mutant must not drop the rest
+        line, cls = test_mutant(wt, m, a, cmd, fail_re, stop, procs, originals, written,
+                                baseline, result)
+    except Exception as ex:
         line, cls = f"{mid}: ERROR; {type(ex).__name__}: {ex}", "ERROR"
     finally:
         restored = True
@@ -181,36 +262,62 @@ def run_one(wt, m, a, rm_paths, cmd, fail_re, stop, procs):
             except (OSError, ValueError) as ex:
                 restored = False
                 errs.append(f"restore of {rel} failed: {ex}")
-        for rp in rm_paths:
-            try:
-                fp = rm_target(wt, rp)
-                if os.path.lexists(fp):
-                    os.remove(fp)
-            except (OSError, ValueError) as ex:
-                errs.append(f"rm {rp} failed: {ex}")
+        errs.extend(cleanup(wt, a.rm))
+        try:
+            check_tree(wt, a.head)
+        except (ValueError, OSError, subprocess.SubprocessError) as ex:
+            restored = False
+            errs.append(str(ex))
     if errs:
-        before = line[len(mid) + 2:] if line else "none"
+        before = line[len(mid) + 2:]
         line, cls = f"{mid}: ERROR; {'; '.join(errs)}; before cleanup: {before}", "ERROR"
     return line, cls, restored
 
 
-def run_share(wt, mutants, a, rm_paths, cmd_tokens, fail_re, w, stop, procs):
-    """Run one share of mutants in worktree `wt`, one result line each."""
-    cmd = [t.replace("{wt}", wt) for t in cmd_tokens]
-    for k, m in enumerate(mutants):
+def run_share(index, wt, mutants, a, cmd_tokens, fail_re, log, stop, procs, summary):
+    """Each worker gets its own clean baseline, worktree, evidence and result slots."""
+    cmd = [token.replace("{wt}", wt) for token in cmd_tokens]
+    baseline_path = os.path.join(a.raw_dir, "baselines", f"{index}.txt")
+    evidence = summary["baselines"][index]
+    failure = None
+    try:
+        check_tree(wt, a.head)
+        try:
+            run = execute(wt, cmd, a.timeout, baseline_path, stop, procs)
+        finally:
+            errors = cleanup(wt, a.rm)
+        evidence.update(raw=baseline_path, exit=run[0], sha256=run[3])
+        if errors:
+            raise ValueError("; ".join(errors))
+        check_tree(wt, a.head)
+        state, inventory = classify(run, fail_re)
+        evidence["status"] = state
+        if state not in {"PASS", "UNVERIFIED"}:
+            failure = "baseline " + state
+        elif inventory is not None and not all(m["want"] in inventory for m in mutants):
+            failure = "target missing on baseline"
+            evidence["status"] = "ERROR"
+    except Exception as ex:
+        evidence["status"] = "ERROR"
+        failure = "baseline " + type(ex).__name__ + ": " + str(ex)
+    log(f"## baseline {index}: {evidence['status']}; worktree {wt}")
+    for m in mutants:
+        mid = m["id"]
+        result = summary["results"][mid]
         if stop.is_set():
-            return
-        line, cls, restored = run_one(wt, m, a, rm_paths, cmd, fail_re, stop, procs)
-        if line:
-            w(line, cls)
-        if not restored:  # no mutant runs on a tree that was not put back
-            for rest in mutants[k + 1:]:
-                w(f"{rest['id']}: ERROR; not run: tree not restored", "ERROR")
-            return
+            failure = "interrupted"
+        if failure:
+            line, cls = f"{mid}: ERROR; not run: {failure}", "ERROR"
+        else:
+            line, cls, restored = run_one(wt, m, a, cmd, fail_re, stop, procs, inventory, result)
+            if not restored:
+                failure = "tree not restored"
+        result["class"] = cls
+        log(line)
 
 
 CHECK_PY = """\
-import os, shutil, stat, sys
+import json, os, shutil, stat, sys
 wt = sys.argv[1]
 s = open(wt + '/src.txt').read()
 open(wt + '/sub/junk.tmp', 'w').write('x')
@@ -238,7 +345,12 @@ elif 'value=1' not in s:
     out, rc = '(fail) test_value\\n', 1
 if not stat.S_ISREG(os.fstat(1).st_mode) and len(out) > 65536:
     out, rc = out[:65536], 0  # like `claude plugin test`: a pipe is cut at 64 KiB, no fail line, exit 0
+ids = ["test_value", "test_other", "test_crlf", "test_big", "x"]
+failed = [{"test": line[7:], "kind": "assertion", "error": "MISMATCH"}
+          for line in out.splitlines() if line.startswith("(fail) ")]
+passed = [test for test in ids if test not in {f["test"] for f in failed}]
 sys.stdout.write(out)
+print("MUTATION_V1 " + json.dumps({"passed": passed, "failed": failed}))
 sys.exit(rc)
 """
 
@@ -279,7 +391,7 @@ def _self_check(root):
         return [{"file": file, "find": find, "replace": replace, "count": count}]
 
     def mu(mid, edits, want="x"):
-        return {"id": mid, "edits": edits, "want": want}
+        return {"id": mid, "edits": edits, "want": want, "want_error": "MISMATCH"}
     mutants = [
         mu("killed", ed("value=1", "value=2"), "test_value"),
         mu("killedother", ed("color=red", "color=blue"), "test_value"),
@@ -294,7 +406,7 @@ def _self_check(root):
             "bigoutput": "KILLED"}
     summary = ("killed 2, killed-other 1, survived 2, unparsed 1, wrong-pattern 1, "
                "error 0, timeout 0")
-    cmd = shlex.join([sys.executable, os.path.join(repo, "check.py"), "{wt}"])
+    cmd = shlex.join([sys.executable, "check.py", "{wt}"])
     n = [0]
 
     def run(lst, *extra, wt=repo, c=cmd):
@@ -326,17 +438,17 @@ def _self_check(root):
     checks = {}
     raw = os.path.join(root, "raw")
     r1, log1 = run(mutants, "--jobs", "1", "--raw-dir", raw)
-    checks["jobs 1: tool exit 0"] = r1.returncode == 0
+    checks["jobs 1: mixed run blocks"] = r1.returncode == 1
     for i, c in want.items():
         checks[f"jobs 1: {i} is {c}, one line"] = result(log1, i) == c
     checks["jobs 1: summary line"] = summary in (log1 or "") and "jobs 1;" in (log1 or "")
     checks["jobs 1: originals byte-exact, tree clean"] = tree_ok()
     rawf = os.path.join(raw, "killed.txt")
     checks["--raw-dir: <id>.txt has exit code and output"] = (
-        os.path.exists(rawf) and read_text(rawf) == "exit 1\n(fail) test_value\n")
+        os.path.exists(rawf) and read_text(rawf).startswith("exit 1\n(fail) test_value\nMUTATION_V1 "))
 
     r2, log2 = run(mutants, "--jobs", "2")
-    checks["jobs 2: tool exit 0"] = r2.returncode == 0
+    checks["jobs 2: mixed run blocks"] = r2.returncode == 1
     for i, c in want.items():
         checks[f"jobs 2: {i} is {c}, one line"] = result(log2, i) == c
     checks["jobs 2: summary line"] = summary in (log2 or "") and "jobs 2;" in (log2 or "")
@@ -397,13 +509,13 @@ def _self_check(root):
     r7, log7 = run([mu("rmlink", ed("mode=ok", "mode=link"))],
                    "--jobs", "1", "--rm", "rmlink", "--rm", "rmdang")  # the test leaves two links
     checks["--rm removes in-tree and dangling symlinks as links, not their targets"] = (
-        r7.returncode == 0 and result(log7, "rmlink") == "SURVIVED"
+        r7.returncode == 1 and result(log7, "rmlink") == "SURVIVED"
         and not os.path.lexists(os.path.join(repo, "rmlink"))
         and not os.path.lexists(os.path.join(repo, "rmdang")) and tree_ok())
 
     r8, log8 = run([mu("crlf-out", ed("mode=ok", "mode=crlf"), "test_crlf")],
                    "--jobs", "1", "--fail-re", "test_crlf$")  # CRLF output, $-anchored pattern
-    checks["CRLF output with a $-anchored --fail-re is KILLED"] = result(log8, "crlf-out") == "KILLED"
+    checks["CRLF output with a $-anchored --fail-re is KILLED"] = r8.returncode == 0 and result(log8, "crlf-out") == "KILLED"
 
     k = mutants[0]
     bad = {"edit ../": ([mu("k", ed("a", "b", file="../outside.txt"))], [], repo),
@@ -455,156 +567,201 @@ def _self_check(root):
     return 0
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--self-check", action="store_true", help="prove the tool's behaviour in a temp repo")
-    ap.add_argument("--worktree")
-    ap.add_argument("--list", dest="listfile")
-    ap.add_argument("--log")
-    ap.add_argument("--cmd", help="test command; {wt} = the worktree it runs against")
-    ap.add_argument("--fail-re", default=r"^\(fail\)", help="regex for a failed-test line")
-    ap.add_argument("--rm", action="append", default=[],
-                    help="relative path of a file deleted after every mutant (one the test run leaves)")
-    ap.add_argument("--jobs", type=int, default=None,
-                    help="parallel worktrees (default min(4, mutants to run))")
-    ap.add_argument("--raw-dir", default=None,
-                    help="write each mutant's full test output to <dir>/<id>.txt")
-    ap.add_argument("ids", nargs="*")
-    a = ap.parse_args()
-    if a.self_check:
-        sys.exit(self_check())
-    for name in ("worktree", "listfile", "log", "cmd"):
-        if not getattr(a, name):
-            ap.error(f"--{name.replace('listfile', 'list')} is required")
+def refuse(msg):
+    print(f"refusing: {msg}", file=sys.stderr)
+    print(json.dumps({"status": "BLOCKED", "error": "invalid input"}))
+    raise SystemExit(2)
 
-    def refuse(msg):
-        print(f"refusing: {msg}", file=sys.stderr)
-        sys.exit(2)
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        refuse(message)
+
+
+def prepare(a):
+    """Validate every plan entry before starting a test or writing an edit."""
     if not os.path.isabs(a.worktree):
-        refuse(f"--worktree must be an absolute path: {a.worktree}")
-    wt = os.path.abspath(a.worktree)
-    rm_paths = a.rm
+        refuse("--worktree must be an absolute path")
+    wt = os.path.realpath(a.worktree)
+    if a.timeout < 1 or (a.jobs is not None and a.jobs < 1):
+        refuse("--jobs and --timeout must be positive")
     fail_re = re.compile(a.fail_re)
-    cmd_tokens = shlex.split(a.cmd)  # split first, then substitute {wt} per token
-
-    r = subprocess.run(["git", "-C", wt, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode or os.path.realpath(r.stdout.strip()) != os.path.realpath(wt):
-        refuse(f"not the top level of a git work tree: {wt}")
-
+    if fail_re.search(""):
+        refuse("--fail-re must not match an empty string")
+    cmd_tokens = shlex.split(a.cmd)
+    if not cmd_tokens or not cmd_tokens[0]:
+        refuse("empty command")
+    a.head = git_out(wt, "rev-parse", "HEAD").strip()
+    check_tree(wt, a.head)
     with open(a.listfile, encoding="utf-8") as f:
-        mutants = json.load(f)
-    try:  # everything that names a path or a file is checked before anything is touched
-        seen = set()
-        for m in mutants:
-            if not ID_RE.fullmatch(m["id"]) or m["id"] in (".", ".."):
-                refuse(f"bad mutant id: {m['id']!r}")
-            if m["id"] in seen:
-                refuse(f"duplicate mutant id: {m['id']!r}")
-            seen.add(m["id"])
-            for e in m["edits"]:
-                inside(wt, e["file"])
-        for rp in rm_paths:
-            rm_target(wt, rp)
-    except (ValueError, KeyError, TypeError) as ex:
-        refuse(f"bad list or --rm entry: {type(ex).__name__}: {ex}")
-    missing = [i for i in a.ids if i not in seen]
-    if missing:
-        refuse(f"unknown ids: {', '.join(missing)}")
+        mutants = json.load(f, object_pairs_hook=unique_object)
+    if not isinstance(mutants, list) or not mutants:
+        refuse("expected a nonempty list of mutants")
+    seen = set()
+    for m in mutants:
+        if not ID_RE.fullmatch(m["id"]) or m["id"] in (".", "..") or m["id"] in seen:
+            refuse("bad or duplicate mutant id")
+        seen.add(m["id"])
+        if not label(m.get("want")) or ("want_error" in m and not label(m["want_error"])):
+            refuse("expected a nonempty exact target and, if supplied, an assertion code")
+        if not isinstance(m["edits"], list) or not m["edits"]:
+            refuse("a mutant needs edits")
+        for e in m["edits"]:
+            if (not isinstance(e["find"], str) or not e["find"] or not isinstance(e["replace"], str)
+                    or e["find"] == e["replace"] or type(e["count"]) is not int or e["count"] < 1):
+                refuse("bad edit")
+            inside(wt, e["file"])
+    for rp in a.rm:
+        if os.path.lexists(rm_target(wt, rp)):
+            refuse("--rm is for test output only; path already exists")
     if a.ids:
+        if len(set(a.ids)) != len(a.ids) or set(a.ids) - seen:
+            refuse("unknown or duplicate selected id")
         mutants = [m for m in mutants if m["id"] in a.ids]
-
-    if git_out(wt, "status", "--short").strip():
-        refuse(f"worktree is dirty: {wt}")
-    jobs = max(1, min(a.jobs if a.jobs is not None else 4, len(mutants)))
+    jobs = min(a.jobs or 4, len(mutants))
     paths = [wt] if jobs == 1 else [f"{wt}-mjob{k}" for k in range(jobs)]
-    if jobs > 1:
-        busy = [p for p in paths if os.path.lexists(p)]
-        if busy:
-            refuse(f"leftover job worktree(s): {', '.join(busy)}")
+    if jobs > 1 and any(os.path.lexists(p) for p in paths):
+        refuse("leftover job worktree")
+    if a.raw_dir is None:
+        a.raw_dir = os.path.abspath(a.log) + ".raw"
+    for path in (a.raw_dir, a.log):
+        if any(os.path.commonpath((os.path.realpath(path), p)) == p for p in [wt, *paths]):
+            refuse("put logs and raw evidence outside the worktrees")
+    a.raw_dir = os.path.abspath(a.raw_dir)
+    if os.path.lexists(a.raw_dir) and (os.path.islink(a.raw_dir) or os.listdir(a.raw_dir)):
+        refuse("use a fresh raw evidence directory for each run")
+    return wt, mutants, paths, cmd_tokens, fail_re
 
+
+def evaluate(a, wt, mutants, paths, cmd_tokens, fail_re, summary):
+    jobs = len(paths)
     stop = threading.Event()
     procs = set()
 
     def on_signal(sig, _f):
+        stop.signal = sig
         stop.set()
         for p in list(procs):
             try:
                 os.killpg(p.pid, signal.SIGTERM)
             except OSError:
                 pass
-        stop.signal = sig
 
-    # Signals stop the workers; each still cleans up its current mutant.
     stop.signal = None
     for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, on_signal)
 
-    out = open(a.log, "a", encoding="utf-8")
+    os.makedirs(a.raw_dir, mode=0o700, exist_ok=True)
+    os.mkdir(os.path.join(a.raw_dir, "baselines"), mode=0o700)
     lock = threading.Lock()
-    counts = dict.fromkeys(CLASSES, 0)
-
-    def log(line):
-        with lock:
-            out.write(line + "\n")
-            out.flush()
-            print(line, flush=True)
-
-    def w(line, res):
-        with lock:
-            counts[res] += 1
-        log(line)
-
     t0 = time.monotonic()
-    head = git_out(wt, "rev-parse", "HEAD").strip()
-    now = datetime.datetime.now().isoformat(timespec="seconds")
-    log(f"\n## mutation run {now}; worktree {wt}; HEAD {head}; jobs {jobs}")
-    log(f"## list {a.listfile}; cmd {shlex.join(cmd_tokens)}; rm {','.join(rm_paths)}")
-
     made = []
-    try:
-        if jobs > 1:
-            for p in paths:
-                r = subprocess.run(["git", "-C", wt, "worktree", "add", "--detach", p, "HEAD"],
-                                   capture_output=True, text=True)
-                if r.returncode:
-                    raise SystemExit(f"worktree add failed for {p}: {r.stderr.strip()}")
-                made.append(p)
-        shares = [mutants[k::jobs] for k in range(jobs)]
-        threads = [threading.Thread(target=run_share,
-                                    args=(p, sh, a, rm_paths, cmd_tokens, fail_re, w, stop, procs))
-                   for p, sh in zip(paths, shares)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            while t.is_alive():
-                t.join(0.5)
-    finally:
-        for p in paths:
-            if not os.path.isdir(p):
-                continue
-            st = git_out(p, "status", "--short").strip()
-            log(f"## tree after run{'' if jobs == 1 else ' ' + p}: " + (st if st else "clean"))
-            log(f"## HEAD after run{'' if jobs == 1 else ' ' + p}: {git_out(p, 'rev-parse', 'HEAD').strip()}")
-        for p in made:
-            if git_out(p, "status", "--short").strip():
-                log(f"## KEPT dirty job worktree {p}")
-                continue
-            r = subprocess.run(["git", "-C", wt, "worktree", "remove", p],
-                               capture_output=True, text=True)
-            log(f"## removed job worktree {p}" if r.returncode == 0
-                else f"## KEPT job worktree {p}: {r.stderr.strip()}")
+    fd = os.open(a.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with open(fd, "a", encoding="utf-8") as out:
+        def log(line):
+            with lock:
+                out.write(line + "\n")
+                out.flush()
+                print(line, flush=True)
 
-    log(f"killed {counts['KILLED']}, killed-other {counts['KILLED-OTHER']}, "
-        f"survived {counts['SURVIVED']}, unparsed {counts['UNPARSED']}, "
-        f"wrong-pattern {counts['PATTERN COUNT WRONG']}, error {counts['ERROR']}, "
-        f"timeout {counts['TIMEOUT']}; jobs {jobs}; wall {time.monotonic() - t0:.0f}s")
-    out.close()
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        log(f"\n## mutation run {now}; worktree {wt}; HEAD {a.head}; jobs {jobs}")
+        log(f"## list {a.listfile}; cmd {shlex.join(cmd_tokens)}; rm {','.join(a.rm)}")
+        try:
+            if jobs > 1:
+                for p in paths:
+                    if stop.is_set():
+                        raise InterruptedError
+                    subprocess.run(["git", "-C", wt, "worktree", "add", "--detach", p, a.head],
+                                   capture_output=True, check=True)
+                    made.append(p)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                futures = [pool.submit(run_share, k, p, mutants[k::jobs], a, cmd_tokens,
+                                       fail_re, log, stop, procs, summary) for k, p in enumerate(paths)]
+                for job in futures:
+                    job.result()  # worker exceptions must reach the final decision
+        except Exception as ex:
+            summary["errors"].append(type(ex).__name__)
+            log(f"## run failed: {ex}")
+        finally:
+            for p in [*made, wt]:
+                try:
+                    check_tree(p, a.head)
+                    log(f"## tree after run {p}: clean; HEAD {a.head}")
+                    if p in made:
+                        subprocess.run(["git", "-C", wt, "worktree", "remove", p],
+                                       capture_output=True, check=True)
+                        log(f"## removed job worktree {p}")
+                except (OSError, ValueError, subprocess.SubprocessError) as ex:
+                    summary["errors"].append("cleanup: " + p)
+                    log(f"## KEPT or could not verify {p}: {ex}")
+        classes = [r["class"] for r in summary["results"].values()]
+        counts = {name: classes.count(name) for name in CLASSES}
+        summary["counts"] = counts
+        log(f"killed {counts['KILLED']}, killed-other {counts['KILLED-OTHER']}, "
+            f"survived {counts['SURVIVED']}, unparsed {counts['UNPARSED']}, "
+            f"wrong-pattern {counts['PATTERN COUNT WRONG']}, error {counts['ERROR']}, "
+            f"timeout {counts['TIMEOUT']}, unverified {counts['UNVERIFIED']}; "
+            f"jobs {jobs}; wall {time.monotonic() - t0:.0f}s")
     if stop.signal:
-        sys.exit(128 + stop.signal)
-    if counts["ERROR"]:
-        sys.exit(1)
+        return 128 + stop.signal
+    if (summary["errors"] or set(summary["results"]) != set(summary["planned"])
+            or counts["KILLED"] != len(summary["planned"])
+            or any(b["status"] != "PASS" for b in summary["baselines"])):
+        return 1
+    for row in [*summary["baselines"], *summary["results"].values()]:
+        with open(row["raw"], "rb") as raw:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: raw.read(64 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != row["sha256"]:
+                summary["errors"].append("raw evidence changed")
+                return 1
+    return 128 + stop.signal if stop.signal else 0
+
+
+def main():
+    ap = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--self-check", action="store_true", help="run an offline synthetic check")
+    ap.add_argument("--worktree")
+    ap.add_argument("--list", dest="listfile")
+    ap.add_argument("--log")
+    ap.add_argument("--cmd", help="test command; {wt} = the worktree it runs against")
+    ap.add_argument("--fail-re", default=r"^\(fail\)", help="additional failed-test diagnostics")
+    ap.add_argument("--rm", action="append", default=[], help="relative test output file to remove")
+    ap.add_argument("--jobs", type=int, help="workers (default min(4, mutants to run))")
+    ap.add_argument("--timeout", type=int, default=TIMEOUT_S, help="seconds per test command")
+    ap.add_argument("--raw-dir", help="fresh evidence directory (default: <log>.raw)")
+    ap.add_argument("ids", nargs="*")
+    a = ap.parse_args()
+    if a.self_check:
+        return self_check()
+    for name in ("worktree", "listfile", "log", "cmd"):
+        if not getattr(a, name):
+            ap.error(f"--{name.replace('listfile', 'list')} is required")
+    try:
+        wt, mutants, paths, cmd_tokens, fail_re = prepare(a)
+    except (OSError, ValueError, KeyError, TypeError, re.error, RecursionError, subprocess.SubprocessError) as ex:
+        refuse(str(ex))
+    summary = {
+        "status": "BLOCKED", "head": a.head, "planned": [m["id"] for m in mutants],
+        "baselines": [{"worktree": p, "status": "ERROR"} for p in paths],
+        "results": {m["id"]: {"worktree": paths[k % len(paths)], "want": m["want"],
+                              "want_error": m.get("want_error"), "class": "ERROR"}
+                    for k, m in enumerate(mutants)},
+        "errors": [],
+    }
+    try:
+        rc = evaluate(a, wt, mutants, paths, cmd_tokens, fail_re, summary)
+    except Exception as ex:
+        summary["errors"].append(type(ex).__name__)
+        print(f"mutation run failed: {ex}", file=sys.stderr)
+        rc = 1
+    if rc == 0:
+        summary["status"] = "PASS"
+    print(json.dumps(summary, sort_keys=True), flush=True)
+    return rc
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

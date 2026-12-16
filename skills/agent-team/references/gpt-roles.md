@@ -23,6 +23,9 @@ has one (SKILL.md "Gate script / heavy-run lock").
   grepping the whole log: Codex logs the files it reads, and a file that mentions "usage limit"
   would look like an error.
 - Timeout, interruption or malformed output → BLOCKED, never keep polling.
+- If a role's isolated root, restricted credentials or authorized tooling is missing,
+  report BLOCKED. An external role cannot land, publish, grant approval or resume a pause.
+  Read-only roles return their work for the Lead to store, without requesting write access.
 - Every GPT-role brief says: do not install or add dependencies (the review worktree is already
   set up), do not touch dependency folders, manifests or lockfiles; do not commit or push.
   Analyst 2 modifies nothing. QA may make temporary mutations/probes in its review worktree only —
