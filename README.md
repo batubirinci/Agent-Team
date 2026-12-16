@@ -36,7 +36,9 @@ Klasördeki bir değişiklik `/reload-plugins` ile alınır.
 - `PreToolUse:Bash` kancası komut çalıştırmaz ve hiçbir zaman `allow` döndürmez. Yalnız
   `pwd` ile sınırlı, sabit Git durum/kimlik sorguları normal uygulama politikasında kalır.
   Diğer **tüm** Bash komutlarında `ask` beklenir; bu, yerel derleme, test ve yazmalar için de
-  ek soru çıkabileceği anlamına gelir. Komutun güvenli olduğunu tahmin etmek yerine sorar.
+  ek soru çıkabileceği anlamına gelir. Kanca, etkin eklentide takım modu ve panelden
+  bağımsızdır; takım modu kapalıyken de izin sorabilir. Kullanıcı onayı gereken bir
+  arka plan adımı onay gelene kadar durur. Komutun güvenli olduğunu tahmin etmek yerine sorar.
   Bozuk/eksik girdi işlemi keser. Başlatma hatası veya 5 saniyelik zaman aşımında
   `onFailure: "block"` ilgili Bash çağrısını engeller. Kanca yoksa, desteklenmiyorsa veya
   istemcide soru sorulamıyorsa yayını durdur; sahibine nedeni bildir ve kurulumu doğrula.

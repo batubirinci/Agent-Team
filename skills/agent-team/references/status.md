@@ -94,12 +94,15 @@ Fields:
   reads (`inceliyor`, `teslim etti`, `sırada`, `BLOCKED · <why>`).
 - `wait` (optional, short, cut at 120 characters): why the task waits (`t2 bitmeden başlamaz`);
   write it for a task waiting on another task or on something outside the team.
-- `done` (optional, `true`): the task is fully finished: its Flow-5 report is given, the work is landed or released as the owner approved,
-  and nothing of it waits on the team or on an owner decision. Write it instead of removing the row: the pane folds the task under
-  `Biten` (`Göster`, or `z` on the terminal). A note for the owner about a finished task goes in `wait`. Never write it while a decision
-  with `task` = this id is open (a `Push onayı` above all): the pane ignores it then. Set every role of that row to `done`, a task session's
-  `Görev oturumu` role too. To reopen the task remove `done`. Keep the 10 newest finished rows. A task session never writes `done`: the session
-  that started it writes `done` on its own row when it lands the work. Only the boolean `true` counts.
+- `done` (optional, `true`): the authorized scope is complete, all required checks have
+  passed, the Flow-5 report has been given, and nothing is pending. A report-only task
+  needs no landing, release or deployment. Those actions require specific owner
+  authorization; if authorized and in scope, verify them before marking done.
+  Keep the row; the pane folds it under `Biten` (`Göster`, or `z` on the terminal).
+  Set every role in the row to `done`. Put an informational note in `wait`, not an open
+  decision. To reopen a task remove `done`. Keep the 10 newest finished rows.
+  A child never writes `done`; the parent marks its own row once the conditions are met.
+  Only the boolean `true` counts.
 - Task state (the pane derives it; never written to the file), precedence blocked > running > done > waiting:
   - `blocked`: any role has `status: "blocked"`, or any open decision with `task` = this task's id has
     a `kind` that, trimmed and lowercased with Turkish rules, starts with `takıldı` or `takildi`

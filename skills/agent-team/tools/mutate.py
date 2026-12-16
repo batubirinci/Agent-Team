@@ -271,7 +271,8 @@ def run_one(wt, m, a, cmd, fail_re, stop, procs, baseline, result):
     if errs:
         before = line[len(mid) + 2:]
         line, cls = f"{mid}: ERROR; {'; '.join(errs)}; before cleanup: {before}", "ERROR"
-    return line, cls, restored
+    # Even a clean Git tree does not clear uncertainty after a cleanup error.
+    return line, cls, restored and not errs
 
 
 def run_share(index, wt, mutants, a, cmd_tokens, fail_re, log, stop, procs, summary):
@@ -483,9 +484,12 @@ def _self_check(root):
     checks["--rm under a parent the test linked out: one ERROR line with the earlier result"] = (
         result(log5, "dyn") == "ERROR"
         and "before cleanup: SURVIVED" in (line(log5, "dyn") or ""))
-    checks["cleanup failures: next mutant still runs, exit 1, counts match lines"] = (
-        result(log5, "killed") == "KILLED" and r5.returncode == 1
-        and "killed 1, killed-other 0, survived 0, unparsed 0, wrong-pattern 1, error 2," in (log5 or ""))
+    summary5 = json.loads(r5.stdout.splitlines()[-1])
+    checks["cleanup failures: next mutant not run, exit 1, counts match lines"] = (
+        line(log5, "killed") == "killed: ERROR; not run: tree not restored" and r5.returncode == 1
+        and summary5["status"] == "BLOCKED" and summary5["results"]["killed"]["class"] == "ERROR"
+        and "raw" not in summary5["results"]["killed"]
+        and "killed 0, killed-other 0, survived 0, unparsed 0, wrong-pattern 1, error 3," in (log5 or ""))
     checks["cleanup failures: tree clean, nothing outside touched"] = tree_ok() and outside_ok()
 
     r6, log6 = run([mu("swap", ed("swap=no", "swap=yes", file="swap.txt")), mutants[0]], "--jobs", "1")
