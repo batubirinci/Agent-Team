@@ -49,7 +49,8 @@ const statusOf = (evidence: unknown[], task: Record<string, unknown> = {}) =>
 // A session over a fake disk. A manual clock: `now` is NOW and every clock.every period is held until `poll()` releases it. `calls` records every stat and read
 // of an evidence path (the status file and the root's stat are named apart), every state write, and every line that left the pane.
 const evBoot = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], o: Boot) => {
-  const STATUS_FILE = o.statusFile ?? '/e/status/shop.json'
+  on('session.id', () => ({ value: '13572468-0000-4000-8000-000000000001' }))
+  const STATUS_FILE = o.statusFile ?? '/e/status/shop--13572468-0000-4000-8000-000000000001.json'
   const disk = { status: o.status ? o.status(o.evidence) : statusOf(o.evidence, o.task), mtime: 1, files: o.files ?? {}, calls: {} as Record<string, number>, root: o.root }
   const log = {
     stat: [] as string[],
@@ -73,7 +74,7 @@ const evBoot = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], o
   on('fs.exists', () => ({ value: true }))
   on('fs.stat', (_, e) => {
     if (e.path === STATUS_FILE) return { value: { kind: 'file', size: 10, mtimeMs: disk.mtime, isLink: false } }
-    if (e.path === STATUS_FILE.replace('/status/shop.json', '')) {
+    if (e.path === STATUS_FILE.replace('/status/shop--13572468-0000-4000-8000-000000000001.json', '')) {
       log.rootStat++
       if (disk.root === 'reject') throw new Error('ENOENT')
       return { value: { kind: 'dir', size: 0, mtimeMs: 1, isLink: false, ...(disk.root === 'norealpath' ? {} : { realPath: e.path }), ...(typeof disk.root === 'object' ? disk.root : {}) } }
@@ -199,7 +200,7 @@ test('criterion 3 (A, owner Q2): any text file under the root is shown, hidden f
   // Source: A criterion 3 and owner-decisions Q2 (hidden files and folders are allowed; only the segments . and .. are refused).
   const paths = ['/h/e/x.json', '/h/e/noext', '/h/e/wt/.git/config', '/h/e/wt/.env', '/h/e/a.diff', '~/e/b.md']
   const files = Object.fromEntries(['/h/e/x.json', '/h/e/noext', '/h/e/wt/.git/config', '/h/e/wt/.env', '/h/e/a.diff', '/h/e/b.md'].map(p => [p, { text: 'ilk satır\nikinci satır' }]))
-  const k = await evBoot($, on, { evidence: paths.map((p, i) => [`L${i}`, p]), files, statusFile: '/h/e/status/shop.json' })
+  const k = await evBoot($, on, { evidence: paths.map((p, i) => [`L${i}`, p]), files, statusFile: '/h/e/status/shop--13572468-0000-4000-8000-000000000001.json' })
   const ui = await k.detail()
   const root = await drawnOf(ui)
   paths.forEach((_, i) => {
@@ -465,7 +466,7 @@ test('criterion 22 (A T1): what a file says is in no atom, no store value, no pr
   await k.poll(3)
   expect(JSON.stringify(k.log.sets)).not.toContain('ZZMARK') // ... and kept nowhere
   expect(k.log.out.filter(l => l.includes('ZZMARK'))).toEqual([])
-  expect(k.log.submits).toContain('Seçim kutusu taşması ne durumda?')
+  expect(k.log.submits).toContain('Görev t1 ne durumda?')
   await ui.unmount()
 })
 

@@ -1,7 +1,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { BandSeg, BindView, Child, Decision, Forward, Other, Outbox, Role, RoleStatus, SessionLine, Task, TaskState, TermEvRow, TermReaderView } from '../types'
-import { STAGE_LABELS, clip, cut, decisionTask, isBlocking, kidCaption, pickedAt, pushOf, sections } from './status'
+import { READ_ONLY, STALE_CARD, canChoose, STAGE_LABELS, clip, cut, decisionTask, isBlocking, kidCaption, pickedAt, sections } from './status'
 
 // The terminal drawing of the pane and the footer (approved design "Terminal arayüzü · şimdi ve öneri"):
 // text and theme colors only, no card fill, no Svg; state is a glyph, never a color alone; every press has a key.
@@ -9,9 +9,8 @@ export type UI = Pick<ReturnType<EngineInterface['ui']['resolve']>, 'Box' | 'But
 
 export const TBOX = { flexDirection: 'column', borderStyle: 'single', borderColor: 'subtle', paddingX: 1 } as const
 export const ROUND = { ...TBOX, borderStyle: 'round' } as const
-// A press that goes through the outbox (the box could not be filled, or the desktop): the card says when the Lead reads it.
+// Only a local desktop preference or a verified child delivery can be queued.
 export const QUEUED = 'Sırada · Lead sıradaki adımda okuyacak'
-export const QUEUED_PUSH = 'Sırada · Lead işini bitirince okuyacak'
 export const hk = (key: string) => ({ plain: true, hotkey: key }) as const
 // Not b l p s t (back, pause, ask, pane are the pane's own); "o" last, as pane-team-on takes it.
 const TASK_KEYS = 'acdefghijkmno'
@@ -95,22 +94,26 @@ export function termUsage({ Text }: UI, rows: readonly (readonly [string, number
 // A task session's decisions (`kids`, each with its task's title and the answers forwarded to it): after the own ones, digits run on, a push takes none;
 // a press is `pressKid` (sent at once to that session).
 export type KidView = { child: Child; title?: string; fwd: readonly Forward[] }
-export function termDecisions({ Box, Button, Text }: UI, decisions: Decision[], tasks: Task[], press: (d: Decision, o: string) => void, lines: readonly string[], out: Outbox, kids: readonly KidView[] = [], pressKid: (c: Child, d: Decision, i: number) => void = () => undefined) {
+export function termDecisions({ Box, Button, Text }: UI, decisions: Decision[], tasks: Task[], press: (d: Decision, o: string) => void, lines: readonly string[], out: Outbox, kids: readonly KidView[] = [], pressKid: (c: Child, d: Decision, i: number) => void = () => undefined, active = false, failedDraft: string | null = null) {
   let n = 0
   return (
     <Box flexDirection="column" gap={1}>
       <Text color="claude">{`◆ ${'Senin sıran'.toLocaleUpperCase('tr')} · ${decisions.length + kids.reduce((t, k) => t + k.child.count, 0)} karar`}</Text>
       {decisions.map(d => {
         const { kind, blocked } = decisionTask(d, tasks)
-        const at = pickedAt(lines, d)
-        const queued = out.queue.find(q => q.id === d.id)
-        const sentTo = out.sent.find(([id]) => id === d.id)?.[1]
+        const enabled = active && canChoose(d)
+        const at = enabled ? pickedAt(lines, d) : -1
+        const queued = out.queue.find(q => q.id === d.id && q.revision === d.revision)
+        const sentTo = out.sent.find(([id, , rev]) => id === d.id && rev === d.revision)?.[1]
         return (
         <Box key={`d-${d.id}`} {...TBOX} borderColor={blocked ? 'error' : TBOX.borderColor}>
           {kind && <Text color={blocked ? 'error' : 'claude'} wrap="truncate-end">{kind}</Text>}
           <Text>{d.text}</Text>
           {d.meta && <Text dimColor>{d.meta}</Text>}
-          {d.options.length > 0 && (
+          {!enabled && <Text dimColor>{canChoose(d) ? STALE_CARD : READ_ONLY}</Text>}
+          {!enabled && d.options.length > 0 && <Text dimColor>{d.options.join(' / ')}</Text>}
+          {enabled && failedDraft === d.id && <Text color="warning" wrap="truncate-end">Taslak yazılamadı · gönderilmedi.</Text>}
+          {enabled && d.options.length > 0 && (
             <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
               {d.options.map((o, i) => {
                 const key = n < 9 ? hk(String(++n)) : { plain: true as const }
@@ -125,24 +128,25 @@ export function termDecisions({ Box, Button, Text }: UI, decisions: Decision[], 
             </Box>
           )}
           {at >= 0 && <Text color="success" wrap="truncate-end">{`✓ seçildi: ${d.options[at]} · Enter ile gider`}</Text>}
-          {at < 0 && queued && <Text dimColor wrap="truncate-end">{pushOf(queued) ? QUEUED_PUSH : QUEUED}</Text>}
-          {at < 0 && !queued && sentTo !== undefined && <Text dimColor wrap="truncate-end">{`Gönderildi: ${sentTo}`}</Text>}
+          {enabled && at < 0 && queued && <Text dimColor wrap="truncate-end">{QUEUED}</Text>}
+          {enabled && at < 0 && !queued && sentTo !== undefined && <Text dimColor wrap="truncate-end">{`Gönderim istendi · uygulama doğrulanmadı: ${sentTo}`}</Text>}
           {/* One caption row from the start, so a press changes its text and never the card's height. */}
-          {at < 0 && !queued && sentTo === undefined && d.options.length > 0 && <Text dimColor wrap="truncate-end">1-9 ile seç · kutuna yazılır</Text>}
+          {enabled && at < 0 && !queued && failedDraft !== d.id && sentTo === undefined && d.options.length > 0 && <Text dimColor wrap="truncate-end">1-9 ile seç · kutuna yazılır</Text>}
         </Box>
         )
       })}
       {kids.flatMap(({ child: c, title, fwd }) => [
         ...c.decisions.map(d => {
           const stuck = d.stuck === true
-          const cap = kidCaption(c, d, fwd.find(x => x.file === c.file && x.id === d.id), true)
+          const f = fwd.find(x => x.file === c.file && x.id === d.id && x.revision === d.revision)
+          const cap = kidCaption(c, d, f, true)
           return (
             <Box key={`kd-${c.task}-${d.id}`} {...TBOX} borderColor={stuck ? 'error' : TBOX.borderColor}>
               <Text color={stuck ? 'error' : 'claude'} wrap="truncate-end">{[d.kind, title, `◇ ${c.name}`].filter(Boolean).join(' · ')}</Text>
               <Text>{d.text}</Text>
               {d.meta && <Text dimColor>{d.meta}</Text>}
               {d.options.length > 0 &&
-                (pushOf(d) ? (
+                (!active || c.stale || !canChoose(d) ? (
                   <Text dimColor>{d.options.map(o => cut(o, 60)).join(' / ')}</Text>
                 ) : (
                   <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
@@ -288,7 +292,7 @@ export function termTasks(ui: UI, sec: ReturnType<typeof sections>, hasOn: boole
 // verdict alone); else `text`. A not pressable entry: a `Text wrap="truncate-end"` with `label` in place of the Button (the other digits do not shift), then the status
 // `Text wrap="truncate-end" dimColor` with `text`. The path is not drawn. With no `t.evidence` no KANIT section (as today). Every Button is plain (`hk`).
 export type DetailLink = { bind?: () => void; unbind?: () => void; by?: string }
-export function termDetail(ui: UI, t: Task, back: () => void, ask: () => void, frame = 0, rows: readonly SessionLine[] = [], link: DetailLink = {}, evidence: readonly TermEvRow[] = [], evOpen: (i: number) => void = () => undefined) {
+export function termDetail(ui: UI, t: Task, back: () => void, ask: (() => void) | undefined, frame = 0, rows: readonly SessionLine[] = [], link: DetailLink = {}, evidence: readonly TermEvRow[] = [], evOpen: (i: number) => void = () => undefined) {
   const { Box, Button, Text } = ui
   const head = (s: string) => <Text weight="bold">{s}</Text>
   const where = [t.branch, t.candidate && `aday ${clip(t.candidate, 7)}`].filter(Boolean).join(' · ')
@@ -298,7 +302,7 @@ export function termDetail(ui: UI, t: Task, back: () => void, ask: () => void, f
         <Button key="detail-back" label="‹ Görevler" onPress={back} {...hk('b')} />
         {link.bind && <Button key="detail-bind" label="Oturum bağla" onPress={link.bind} {...hk('g')} />}
         {link.unbind && <Button key="detail-unbind" label="Bağı çöz" onPress={link.unbind} {...hk('u')} />}
-        <Button key="detail-ask" label="Lead'e sor" onPress={ask} {...hk('s')} />
+        {ask && <Button key="detail-ask" label="Lead'e sor" onPress={ask} {...hk('s')} />}
       </Box>
       <Box key="detail-summary" {...ROUND}>
         <Text weight="bold">{t.title}</Text>
@@ -318,6 +322,7 @@ export function termDetail(ui: UI, t: Task, back: () => void, ask: () => void, f
       )}
       <Box flexDirection="column">
         {head('TURLAR')}
+        {t.rounds && <Text dimColor>Durum dosyasındaki sonuç · doğrulanmadı</Text>}
         {t.rounds ? (
           t.rounds.map((r, i) => (
             <Box key={`round-${i}`} {...ROUND}>
@@ -353,7 +358,7 @@ export function termDetail(ui: UI, t: Task, back: () => void, ask: () => void, f
               )}
               {/* A space, never '': an empty Text may collapse its row. */}
               <Text wrap="truncate-end" dimColor={e.dim || !e.pressable || undefined}>
-                {e.chip && <Text color={e.chip === 'GO' ? 'success' : 'error'}>{e.chip}</Text>}
+                {e.chip && <Text color={e.chip === 'GO' ? 'warning' : 'error'}>{`Önizleme: ${e.chip} (doğrulanmadı)`}</Text>}
                 {e.chip ? (e.text !== '' && ` · ${e.text}`) : e.text || ' '}
               </Text>
             </Box>
@@ -375,7 +380,7 @@ export function termDetail(ui: UI, t: Task, back: () => void, ask: () => void, f
 //     `onPage(page + 1)` only when page < y - 1; p calls `onPage(page - 1)` only when page > 0 (clamped page); otherwise nothing is called (no atom write).
 //  5. Only when `v.nav`: row with `Button key="reader-next" label="sonraki kanıt"` hotkey k (`onNext`) and `Button key="reader-prev" label="önceki kanıt"` hotkey o (`onPrev`).
 // Every Button is plain (`hk`); no Svg, no Markdown, no clock call, no timer. The hotkeys drawn are exactly b s n p k o (k o only with `nav`).
-export type ReaderHandlers = { onBack: () => void; onAsk: () => void; onPage: (page: number) => void; onNext: () => void; onPrev: () => void }
+export type ReaderHandlers = { onBack: () => void; onAsk?: () => void; onPage: (page: number) => void; onNext: () => void; onPrev: () => void }
 const PAGE_ROWS = 14
 export function termReader(ui: UI, v: TermReaderView, on: ReaderHandlers) {
   const { Box, Button, Text } = ui
@@ -385,7 +390,7 @@ export function termReader(ui: UI, v: TermReaderView, on: ReaderHandlers) {
     <Box flexDirection="column" gap={1}>
       <Box flexDirection="row" justifyContent="space-between" gap={2}>
         <Button key="reader-back" label="‹ Görev" onPress={on.onBack} {...hk('b')} />
-        <Button key="reader-ask" label="Lead'e sor" onPress={on.onAsk} {...hk('s')} />
+        {on.onAsk && <Button key="reader-ask" label="Lead'e sor" onPress={on.onAsk} {...hk('s')} />}
       </Box>
       <Box key="reader-head" {...ROUND}>
         <Text weight="bold" wrap="truncate-end">{v.label}</Text>

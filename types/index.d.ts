@@ -49,6 +49,9 @@ export type Decision = {
   // carried to another session) and a "stuck" report. Every consumer reads these.
   push: boolean
   stuck: boolean
+  // A bounded snapshot of one local-only decision and its task identity. Absent = display only.
+  // Never a credential or permission to write to a remote.
+  revision?: string
 }
 
 export type Status = {
@@ -66,7 +69,8 @@ export type Status = {
 // hand. A task session's `bound`: the task, the code it presented and the token the parent's presses must carry.
 export type Kid = { code: string; at: number; to?: string }
 export type Bound = { task: string; code: string; token: string }
-export type SessionRecord = { file: string; mode: Mode; at: string; announced?: string; kids?: Record<string, Kid>; bound?: Bound }
+// owner is only set when /clear carries a file forward from an earlier full session id.
+export type SessionRecord = { file: string; owner?: string; mode: Mode; at: string; announced?: string; kids?: Record<string, Kid>; bound?: Bound }
 
 // A task of this session's `kids` as the store resolves it: bound (one file presents the code: its session ids, newest first, at most 3, and the token of the
 // newest), unbound (none) or conflict (two or more files). `by`: the start code, or the owner's hand.
@@ -89,23 +93,23 @@ export type OtherDecision = { kind?: string; text: string; options: string[]; st
 // `count` and `stuckCount` count all the file's decisions; `decisions` keeps the first few, cut.
 export type Other = { file: string; project: string; name: string; when: string; count: number; stuckCount: number; decisions: OtherDecision[] }
 
-// A task session (a child) linked to one of this session's tasks, from its own status file: `card` is its task of that id (else its first), `more` its
-// other tasks, `decisions` its first 10 (cut), `count` all of them.
-export type Child = { file: string; task: string; name: string; mtimeMs: number; updatedAt?: string; card?: Task; more: number; decisions: Decision[]; count: number }
+// A task session (a child) linked to one of this session's tasks, from its own status file: `card` is its task of that exact written id only, `more` its
+// other tasks, `decisions` the first 10 matching this task, `count` all of its decisions.
+export type Child = { stale?: boolean; file: string; task: string; name: string; mtimeMs: number; updatedAt?: string; card?: Task; more: number; decisions: Decision[]; count: number }
 
 // A main-pane press on a child's decision: delivered (`sent`) or not (`failed`, until the child's file changes: `mtimeMs` is its mtime then).
 // `i`: the 1-based index of the option, `option` its label as drawn; `at`: when it was pressed (a `sent` answer goes when a parse of its file no longer lists it with that label, or after 24 h while its file is not parsed with it).
-export type Forward = { file: string; id: string; i: number; option: string; state: 'sent' | 'failed'; mtimeMs: number; at: number }
+export type Forward = { revision?: string; file: string; id: string; i: number; option: string; state: 'sent' | 'failed'; mtimeMs: number; at: number }
 
 // One row under a joined task's state row, or a child decision card's caption; no `color` is dim.
 export type SessionLine = { text: string; color?: 'warning' | 'error' | 'success' }
 
 // A pane press on its way to the Lead: its line, the decision it answers (id, option) and whether it is an approval of an irreversible action.
-export type Press = { line: string; id?: string; option?: string; push?: boolean }
+export type Press = { line: string; file?: string; revision?: string; id?: string; option?: string; push?: boolean }
 
-// `queue`: presses not yet delivered, in press order; `sent`: [decision id, option] of decisions whose line was delivered;
+// `queue`: presses not yet delivered, in press order; `sent`: [decision id, option, revision] of decisions whose line was delivered;
 // `said`: lines with no decision (Pause, Devam) submitted as the owner, until the status file is read again.
-export type Outbox = { queue: Press[]; sent: [string, string][]; said: string[] }
+export type Outbox = { queue: Press[]; sent: [string, string, string?][]; said: string[] }
 
 // A resumed session: when it started (the pane warns while the status file is older; 0: not reopened) and whether its first prompt still owes
 // the Lead the reopen line. An atom, so a hot reload keeps both and /clear resets them.
@@ -177,6 +181,7 @@ declare module 'claude-code' {
       doneOpen: Shaped<boolean>
       tab: Shaped<'running' | 'waiting' | 'done' | null>
       karar: Shaped<string[]>
+      draftError: Shaped<string | null>
       outbox: Shaped<Outbox>
       reopen: Shaped<Reopen>
       placed: Shaped<boolean>

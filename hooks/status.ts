@@ -42,7 +42,16 @@ const kindOf = (kind?: string) => (kind ?? '').replace(/[\u0307\u200b-\u200d\u20
 export const isStuck = (kind?: string) => kindOf(kind).startsWith('takildi')
 
 // A decision whose kind says it approves an irreversible action ("Push onayı ...", any case, also "push onayi"): never carried by a tool result.
-export const isPush = (kind?: string) => kindOf(kind).startsWith('push onayi')
+export const isPush = (kind?: string) => /^(?:push onayi|pr onayi|pull request|remote merge|uzak birleştirme|uzak silme)/.test(kindOf(kind))
+
+// Neither a kind nor a model-written option is an authorization. Only these two
+// local workflows have buttons. An unknown shape is still visible as guidance.
+export const READ_ONLY = 'Salt okunur · Uzaktan işlem için panel onay vermez.'
+export const STALE_CARD = 'Salt okunur · Güncel durum bekleniyor.'
+export const canChoose = (d: Decision) => !pushOf(d) && !!d.revision
+export const freshAt = (mtime: number, now: number) =>
+  Number.isFinite(now) && Number.isFinite(mtime) && mtime > 0 && now >= mtime - 5_000 && now - mtime < STALE_MS
+
 
 // How every consumer reads a decision's push flag (fail closed): a push unless the flag is the boolean false. A value stored by an earlier build, or any
 // other path that lost the flag, never gives a button, a digit, a forward or a tool-result delivery.
@@ -62,7 +71,7 @@ export const findingLine = (f: Finding, closed: boolean) => [f.where, f.origin &
 // task's own `blocking` count is 0: a file that says a blocker is open as well as GO contradicts itself, and nothing is drawn closed then.
 export const isClosed = (t: Pick<Task, 'rounds' | 'blocking'>, i: number, f: Finding) => {
   const rounds = t.rounds ?? []
-  return (t.blocking ?? 0) <= 0 && rounds.at(-1)?.verdict === 'GO' && i < rounds.length - 1 && isBlocking(f)
+  return t.blocking === 0 && rounds.at(-1)?.verdict === 'GO' && !rounds.at(-1)?.findings.some(isBlocking) && i < rounds.length - 1 && isBlocking(f)
 }
 // The line beside the last verdict: "2 turda · 1 engelleyici kapandı · 3 takip". Every number is the file's own (the last round's n, the earlier rounds' BLOCKING
 // findings, the task's blocking and followup counts). A blocker listed in several rounds counts once: distinct (what, where) pairs.
@@ -81,7 +90,20 @@ export function parseStatus(text: string): Status {
 
   const decisionIds = new Set<string>()
   const taskIds = new Set<string>()
-  const decisions: Decision[] = list(raw.decisions).flatMap((d, i) => {
+  const rawDecisions = list(raw.decisions)
+  const rawTasks = list(raw.tasks)
+  const count = (rows: Obj[]) => {
+    const counts = new Map<string, number>()
+    for (const row of rows) {
+      const id = idOf(row.id)
+      if (id) counts.set(id, (counts.get(id) ?? 0) + 1)
+    }
+    return counts
+  }
+  const dc = count(rawDecisions)
+  const tc = count(rawTasks)
+  const taskById = new Map(rawTasks.map(t => [idOf(t.id), t]))
+  const decisions: Decision[] = rawDecisions.flatMap((d, i) => {
     const t = str(d.text)
     if (!t) return []
     const options = Array.isArray(d.options) ? d.options.map(o => str(o)).filter((o): o is string => !!o).slice(0, 4) : []
@@ -89,10 +111,32 @@ export function parseStatus(text: string): Status {
     // reads the flags, never the kind text, which a copy may cut (a padded "Push onayı" must never lose its flag).
     const kind = str(d.kind)
     const raw = typeof d.kind === 'string' ? d.kind : undefined
-    return [{ id: written(d.id, decisionIds) ?? `#${i + 1}`, kind, text: t, meta: str(d.meta), task: idOf(d.task), options, push: isPush(kind) || isPush(raw), stuck: isStuck(kind) || isStuck(raw) }]
+    const id = written(d.id, decisionIds)
+    const task = idOf(d.task)
+    const row = task && taskById.get(task)
+    const push = isPush(kind) || isPush(raw)
+    const stuck = isStuck(kind) || isStuck(raw)
+    // No guessed ids, lossy labels or ambiguous options cross the local decision channel.
+    // The snapshot includes every declared decision field, even if the UI does not draw it.
+    const localKind = kindOf(kind) === 'ürün karari' || /^takildi(?:$| · )/.test(kindOf(kind))
+    // A local form that also mentions an external operation gets no shortcut.
+    // This is an extra UI precaution, never the permission boundary.
+    const external = /\b(?:push|pull request|pr|remote|merge|deploy)\b|uzak (?:dal|işlem|sil|birleştir)/iu
+    const local = localKind && ![kind, t, str(d.meta), ...options].some(x => !!x && external.test(x))
+    const linked = d.task === undefined || (task && row && str(row.title) && tc.get(task) === 1)
+    const exact = Array.isArray(d.options) && d.options.length === options.length && options.length > 0 &&
+      new Set(options).size === options.length && d.options.every((o, j) => o === options[j] && flat(o) === o && label(o) === o)
+    const snapshot = id && dc.get(id) === 1 && !push && local && linked && exact &&
+      Object.keys(d).every(k => ['id', 'kind', 'text', 'task', 'meta', 'options', 'revision'].includes(k)) &&
+      (d.revision === undefined || typeof d.revision === 'string' || Number.isSafeInteger(d.revision)) &&
+      t === d.text && raw === kind && clip(t, 400) === t && (!kind || clip(kind, 120) === kind) &&
+      (d.meta === undefined || (str(d.meta) === d.meta && clip(d.meta as string, 120) === d.meta)) &&
+      JSON.stringify([d, row && [row.id, row.title, row.branch, row.candidate]])
+    const revision = snapshot && snapshot.length <= 2048 ? snapshot : undefined
+    return [{ id: id ?? `#${i + 1}`, kind, text: t, meta: str(d.meta), task, options, push, stuck, ...(revision && { revision }) }]
   })
 
-  const tasks: Task[] = list(raw.tasks).flatMap((t, i) => {
+  const tasks: Task[] = rawTasks.flatMap((t, i) => {
     const title = str(t.title)
     if (!title) return []
     const stage = STAGES.indexOf(String(t.stage) as (typeof STAGES)[number])
@@ -122,7 +166,7 @@ export function parseStatus(text: string): Status {
       })
       .slice(0, 6)
     // A task with no (usable) id in the file gets one for the UI only; a decision can name only an id that is written.
-    const own = written(t.id, taskIds)
+    const own = typeof t.id === 'string' && tc.get(t.id) === 1 ? written(t.id, taskIds) : undefined
     const id = own ?? `#${i + 1}`
     const sessionName = isObj(t.session) ? short(t.session.name, 60) : undefined
     const wait = short(t.wait, 120)
@@ -142,7 +186,7 @@ export function parseStatus(text: string): Status {
       stage: stage < 0 ? 0 : stage,
       round: num(t.round),
       candidate: str(t.candidate),
-      blocking: num(t.blocking),
+      blocking: Number.isInteger(t.blocking) ? num(t.blocking) : undefined,
       followup: num(t.followup),
       wait,
       ...(finished && { done: true as const }),
@@ -218,16 +262,17 @@ export function stopped(s: Status) {
 // The press that asks the Lead where things stand, and the fixed prefix of the one context line a reopened session's first prompt carries.
 export const ASK_WHERE = 'Nerede kaldık?'
 export const REOPEN = '[Agent Team · yeniden açılış]'
+const RETURN_RULE = 'Yalnız durum bildir; yeniden açılış veya durum sorusu devam izni değildir. Duraklatma, bütçe sınırı ve bekleyen kararları koru; otomatik devam etme.'
 
 export function reopenLine(s: Status | null, now: number) {
   // A file the pane could not read (missing, bad): no time, no roles, only the step.
-  if (!s) return `${REOPEN} Oturum yeniden açıldı; durum dosyası okunamadı. agent-team skill'inin "Geri dönüş" adımını çalıştır.`
+  if (!s) return `${REOPEN} Oturum yeniden açıldı; durum dosyası okunamadı. ${RETURN_RULE}`
   const names = s.tasks.filter(t => !t.session).flatMap(t => t.roles.filter(r => r.status === 'running').map(r => `${t.title} · ${r.name}`))
   const when = stamp(s.updatedAt, now).text
   return [
     `${REOPEN} Oturum yeniden açıldı; durum dosyasının son yazımı ${when ?? 'bilinmiyor'}.`,
     names.length ? `Çalışıyor görünen roller (eski sürecin işiydi, durmuştur): ${names.slice(0, 10).join('; ')}.` : 'Çalışıyor görünen rol yok.',
-    `agent-team skill'inin "Geri dönüş" adımını çalıştır.`,
+    RETURN_RULE,
   ].join(' ')
 }
 
@@ -346,6 +391,7 @@ const boundOf = (x: unknown): Bound | undefined =>
 
 // A store record is data on disk: it counts only if it is well formed and its file is directly in <statusDir>/ and ends in .json. Of `kids` and `bound` only
 // well formed ones are kept (at most 16 kids, the newest).
+export const sessionId = (s: unknown) => typeof s === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(s) ? s : ''
 export function parseRecord(raw: unknown, statusDir: string): SessionRecord | undefined {
   if (!isObj(raw) || typeof raw.file !== 'string' || typeof raw.at !== 'string' || !isObj(raw.mode)) return undefined
   const { file, at, mode, announced } = raw
@@ -353,7 +399,8 @@ export function parseRecord(raw: unknown, statusDir: string): SessionRecord | un
   if (!file.endsWith('.json') || !file.startsWith(`${statusDir}/`) || file.slice(statusDir.length + 1).includes('/')) return undefined
   const kids = kidsIn(raw.kids)
   const bound = boundOf(raw.bound)
-  return { file, mode: { isOn: mode.isOn, source: mode.source as Mode['source'] }, at, ...(typeof announced === 'string' && { announced }), ...(kids && { kids }), ...(bound && { bound }) }
+  if ('owner' in raw && !sessionId(raw.owner)) return undefined
+  return { file, ...(sessionId(raw.owner) && { owner: sessionId(raw.owner) }), mode: { isOn: mode.isOn, source: mode.source as Mode['source'] }, at, ...(typeof announced === 'string' && { announced }), ...(kids && { kids }), ...(bound && { bound }) }
 }
 
 // The store's session records as one list: `sid` is the id after `session:` (never empty).
@@ -372,7 +419,8 @@ export function othersOf(recs: readonly Rec[], sid: string): Rec[][] {
 }
 
 // A binding is valid while another session (othersOf) holds that code for that task in its `kids`; else it is void (treated as absent).
-export const isValid = (recs: readonly Rec[], sid: string, b: Bound | undefined) => !!b && othersOf(recs, sid).some(g => g.some(x => x.r.kids?.[b.task]?.code === b.code))
+export const isValid = (recs: readonly Rec[], sid: string, b: Bound | undefined) =>
+  !!sid && !!b && othersOf(recs, sid).filter(g => g.some(x => x.r.mode.isOn && x.r.kids?.[b.task]?.code === b.code)).length === 1
 
 // Trust addendum §1.4: for each `kids[h]` of this session's own record, the other sessions' records (othersOf) whose `bound` has that task and code. None: unbound; one
 // file: bound (ids newest first, at most 3; the newest's token); two or more files: conflict. At most 8 bound: the tasks the own file writes now (`open`)
@@ -381,7 +429,7 @@ export function linksOf(recs: readonly Rec[], own: string, open: ReadonlySet<str
   const kids = recs.find(x => x.sid === own)?.r.kids ?? {}
   const all = Object.entries(kids).flatMap(([task, k]): Link[] => {
     const by = k.to ? 'owner' : 'code'
-    const held = othersOf(recs, own).map(g => g.filter(x => x.r.bound?.task === task && x.r.bound.code === k.code)).filter(g => g.length)
+    const held = othersOf(recs, own).map(g => g.filter(x => x.r.mode.isOn && x.r.bound?.task === task && x.r.bound.code === k.code)).filter(g => g.length)
     const holders = held[0] ?? []
     if (!holders.length) return [{ task, state: 'unbound', ids: [], by, at: k.at }]
     if (held.length > 1) return [{ task, state: 'conflict', ids: [], by, at: k.at }]
@@ -394,12 +442,12 @@ export function linksOf(recs: readonly Rec[], own: string, open: ReadonlySet<str
 
 // The records that started a bound task session (its report targets): other sessions' (othersOf), `kids[task].code` is its code; newest first, at most 3.
 export const parentsOf = (recs: readonly Rec[], own: string, b: Bound) =>
-  othersOf(recs, own).flatMap(g => g.filter(x => x.r.kids?.[b.task]?.code === b.code)).sort(newest).slice(0, 3).map(x => x.sid)
+  isValid(recs, own, b) ? othersOf(recs, own).flatMap(g => g.filter(x => x.r.mode.isOn && x.r.kids?.[b.task]?.code === b.code)).sort(newest).slice(0, 3).map(x => x.sid) : []
 
 // "<project> · <id8>" of a record (the file's project part as otherSession names it, the id8 of the session id in the store key).
 const projectOf = (file: string) => {
   const base = baseName(file).replace(/\.json$/, '')
-  return base.match(/^(.+)--([^-]{8})$/)?.[1] ?? base
+  return base.match(/^(.+)--([A-Za-z0-9_-]{8,128})$/)?.[1] ?? base
 }
 
 // The sessions the owner may bind to a task by hand (§1.9): each other session's newest record (othersOf), team mode on, with no `kids` and no valid `bound`; newest record first
@@ -437,14 +485,14 @@ export const cut = (x: string, n: number) => (Array.from(x).length > n ? `${clip
 export function otherSession(e: DirEntry, s: Status): Other | undefined {
   if (!s.decisions.length) return undefined
   const base = e.name.replace(/\.json$/, '')
-  const m = base.match(/^(.+)--([^-]{8})$/)
+  const m = base.match(/^(.+)--([A-Za-z0-9_-]{8,128})$/)
   const project = m?.[1] ?? base
   const d = new Date(e.mtimeMs)
   const all = s.decisions.map(x => ({ x, ...decisionTask(x, s.tasks) }))
   return {
     file: e.name,
     project,
-    name: m ? `${project} · ${m[2]}` : project,
+    name: m ? `${project} · ${m[2]!.slice(0, 8)}` : project,
     when: clockOf(s.updatedAt) ?? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
     count: all.length,
     stuckCount: all.filter(a => a.blocked || a.x.stuck).length,
@@ -462,11 +510,12 @@ export function otherSession(e: DirEntry, s: Status): Other | undefined {
 const CHILDREN = 8
 const ROLES = 12
 export const STALE_MS = 1_800_000 // a guess from the skill's 20/40 minute watch, not a measured value
-// The label of a child's option, as drawn and as sent (the child checks the same cut of its own option).
+// Visual shortening only. A shortened option is display-only, never forwarded.
 export const label = (o: string) => cut(flat(o), OTHER_OPTION)
 
 export const childOf = (e: DirEntry, s: Status, task: string): Child => {
-  const t = s.tasks.find(x => x.id === task) ?? s.tasks[0]
+  const t = s.tasks.find(x => !x.generatedId && x.id === task)
+  const scoped = t ? s.decisions.filter(d => d.task === task) : []
   const card = t && {
     ...t,
     roles: t.roles.slice(0, ROLES).map(r => ({ ...r, name: cut(r.name, 60), state: cut(r.state, 60) })),
@@ -483,8 +532,8 @@ export const childOf = (e: DirEntry, s: Status, task: string): Child => {
     updatedAt: s.updatedAt,
     card,
     more: card ? s.tasks.length - 1 : 0,
-    decisions: s.decisions.slice(0, OTHER_DECISIONS).map(d => ({ ...d, text: cut(d.text, OTHER_TEXT), kind: d.kind && cut(d.kind, OTHER_KIND), meta: d.meta && cut(d.meta, OTHER_KIND), options: d.options.map(label) })),
-    count: s.decisions.length,
+    decisions: scoped.slice(0, OTHER_DECISIONS).map(d => ({ ...d, text: cut(d.text, OTHER_TEXT), kind: d.kind && cut(d.kind, OTHER_KIND), meta: d.meta && cut(d.meta, OTHER_KIND), options: d.options.map(label) })),
+    count: scoped.length,
   }
 }
 
@@ -524,7 +573,12 @@ export function sessionLines(t: Task, l: Link | undefined, c: Child | undefined,
   if (l?.state === 'conflict') return [{ text: `${term ? '✗ ' : ''}ayrı oturum · ${t.id} · iki oturum aynı kodu gösterdi`, color: 'error' }]
   if (l?.state !== 'bound') return bindable(t, l) ? [{ text: term ? `◇ ayrı oturum · ${t.session?.name ?? t.id} · bağlanmadı · ayrıntıda bağla` : `ayrı oturum · ${t.session?.name ?? t.id} · bağlanmadı` }] : []
   const id8 = l.ids[0]?.slice(0, 8) ?? ''
-  if (!c) return [{ text: `${mark}ayrı oturum · ${t.id} · ${id8} · durum dosyası bekleniyor` }]
+  if (!c?.card) return [{ text: `${mark}ayrı oturum · ${t.id} · ${id8} · durum dosyası bekleniyor` }]
+  if (c.stale) {
+    const old = c.card.state === 'running' && o.now - c.mtimeMs > STALE_MS
+    const age = old ? [{ text: `⚠ ${ago(o.now - c.mtimeMs)} önce yazdı · durmuş olabilir`, color: 'warning' as const }] : []
+    return [...age, { text: STALE_CARD, color: 'warning' }]
+  }
   const d = new Date(c.mtimeMs)
   const when = stamp(c.updatedAt, o.now).text ?? `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   const first: SessionLine[] = o.failed
@@ -541,9 +595,10 @@ export function sessionLines(t: Task, l: Link | undefined, c: Child | undefined,
 
 // The one caption row of a child's decision card (Turkish, exact): push, sent, failed, or the idle line; `f` is the answer's state, if any.
 export function kidCaption(c: Child, d: Decision, f: Forward | undefined, term: boolean): SessionLine | undefined {
-  if (pushOf(d)) return { text: 'Push onayı yalnız o oturumda verilir' }
-  if (f?.state === 'sent') return { text: `Gönderildi: ${cut(f.option, 60)} · ${c.name} oturumuna`, color: 'success' }
-  if (f?.state === 'failed') return { text: 'Gönderilemedi · oturum açık değil, cevabı o oturumda ver', color: 'error' }
+  if (!canChoose(d)) return { text: READ_ONLY }
+  if (c.stale) return { text: STALE_CARD }
+  if (f?.state === 'sent') return { text: `İletildi · uygulama doğrulanmadı: ${cut(f.option, 60)}`, color: 'warning' }
+  if (f?.state === 'failed') return { text: 'Gönderilemedi · oturumu ve güncel kararı kontrol et', color: 'error' }
   return d.options.length ? { text: term ? `1-9 ile seç · ${c.name} oturumuna hemen gider` : `Bir seçeneğe bas · ${c.name} oturumuna gider` } : undefined
 }
 

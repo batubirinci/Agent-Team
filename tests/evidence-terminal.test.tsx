@@ -62,11 +62,11 @@ test('criterion 29 (F 5.3 detail rows): a chip is the verdict word in success / 
   // Source: F section "Terminal row with an empty summary: the verdict alone (`NO-GO`), no ` · `"; TermEvRow doc in types/index.d.ts.
   const root = drawDetail(EV)
   const status = (i: number) => (byKey(root, `ev-${i}`).children as Node[])[1] as Node
-  expect(textOf(status(0))).toBe('NO-GO · 2 blocking bulgu')
-  expect(textOf(status(1))).toBe('GO')
+  expect(textOf(status(0))).toBe('Önizleme: NO-GO (doğrulanmadı) · 2 blocking bulgu')
+  expect(textOf(status(1))).toBe('Önizleme: GO (doğrulanmadı)')
   expect(textOf(status(2))).toBe('ilk satır')
-  expect(nodesOf(status(0)).find(n => textOf(n) === 'NO-GO' && n !== status(0))?.props?.color).toBe('error')
-  expect(nodesOf(status(1)).find(n => textOf(n) === 'GO' && n !== status(1))?.props?.color).toBe('success')
+  expect(nodesOf(status(0)).find(n => textOf(n) === 'Önizleme: NO-GO (doğrulanmadı)' && n !== status(0))?.props?.color).toBe('error')
+  expect(nodesOf(status(1)).find(n => textOf(n) === 'Önizleme: GO (doğrulanmadı)' && n !== status(1))?.props?.color).toBe('warning')
   expect(status(2).props?.dimColor).toBeUndefined()
 })
 
