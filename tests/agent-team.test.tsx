@@ -349,6 +349,7 @@ const SHA_B = 'bbbbbbb2222222222222222222222222222222bb'
 const detailStatus = (task: Record<string, unknown>) =>
   JSON.stringify({ v: 1, tasks: [{ id: 't1', title: 'Seçim kutusu taşması', branch: 'feat/sel', stage: 'review', candidate: SHA_B, roles: [], ...task }] })
 const DETAIL = detailStatus({
+  blocking: 0, // Only an explicit current zero may close the previous finding.
   rounds: [
     {
       n: 1,
@@ -451,8 +452,8 @@ test('a task card opens its detail view with rounds and evidence, back returns, 
   }
   // hardening criterion 1: the terminal fills the box; the desktop (where a fill is an unseen draft) presses a one-line question.
   expect(filled).toEqual(['Görev t1 hakkında: '])
-  // Review revision 1: the ask replaces what is in the prompt box, as the empty-pane examples do.
-  expect(modes).toEqual(['replace'])
+  // A terminal question preserves the current draft.
+  expect(modes).toEqual(['append'])
   expect(sent).toEqual(['Görev t1 ne durumda?'])
 })
 
@@ -1466,7 +1467,7 @@ test('terminal list: a task with no candidate and no round has no Tur line, with
   expect(textNode(inBox('a'), /blocking|follow-up/)).toBeUndefined()
 })
 
-test('terminal detail: back and ask on one row, summary box, ROLLER, TURLAR newest first in round boxes, KANIT one row per entry with no path', async ($, on) => {
+test('terminal detail: mode off keeps Back but hides Ask, summary box, ROLLER, TURLAR newest first in round boxes, KANIT one row per entry with no path', async ($, on) => {
   // Source: the terminal-boxes design in the Lead's brief ("Detail view"), strings spelled out by hand from it.
   await boot($, on, detailStatus({
     roles: [{ name: 'Developer', state: 'yazıyor', status: 'running' }],
@@ -1482,11 +1483,12 @@ test('terminal detail: back and ask on one row, summary box, ROLLER, TURLAR newe
   await ui.press({ key: 'detail-t1' })
   const root = await drawnOf(ui)
 
-  // First line: b: ‹ Görevler left, s: Lead'e sor right, one row.
+  // Mode off is read-only: Back remains available; no question action.
   const top = nodesOf(root).find(n => n.props?.flexDirection === 'row' && (n.children ?? []).some(c => typeof c !== 'string' && c.props?.key === 'detail-back')) as Node
   expect(top.props).toMatchObject({ flexDirection: 'row', justifyContent: 'space-between' })
-  expect(top.children?.map(c => (typeof c === 'string' ? c : c.props?.key))).toEqual(['detail-back', 'detail-ask'])
-  expect(top.children?.map(c => (typeof c === 'string' ? c : [c.props?.label, c.props?.hotkey]))).toEqual([['‹ Görevler', 'b'], ["Lead'e sor", 's']])
+  expect(top.children?.map(c => (typeof c === 'string' ? c : c.props?.key))).toEqual(['detail-back'])
+  expect(top.children?.map(c => (typeof c === 'string' ? c : [c.props?.label, c.props?.hotkey]))).toEqual([['‹ Görevler', 'b']])
+  expect(textNode(root, /^Durum dosyasındaki sonuç · doğrulanmadı$/)).toBeDefined()
 
   // Summary box: round subtle; title bold; "<branch> · aday <sha7>" dim; stage line + label; counts.
   const sum = nodesOf(root).find(n => n.props?.key === 'detail-summary') as Node
@@ -4187,9 +4189,13 @@ test('hardening D15: a missing status file at the first prompt carries the same 
   expect(first[0]).toContain('otomatik devam etme')
 })
 
-test('hardening D15: an unreadable file the Lead rewrote since the reopen sends no line', async ($, on) => {
+test('hardening D15: a still unreadable rewrite cannot authorize continuation', async ($, on) => {
   const r = await rBoot($, on, { status: '{ bozuk' })
   await r.rewrite('{ hâlâ bozuk')
+  const first = await r.prompt()
+  expect(first).toHaveLength(1)
+  expect(first[0]).toContain('okunamadı')
+  expect(first[0]).toContain('otomatik devam etme')
   expect(await r.prompt()).toEqual([])
 })
 
