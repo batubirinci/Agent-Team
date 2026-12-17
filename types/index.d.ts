@@ -165,6 +165,9 @@ export type TermEvRow = { label: string; pressable: boolean; chip?: 'GO' | 'NO-G
 // `nav`: two or more distinct evidence paths (the k / o Buttons exist).
 export type TermReaderView = { label: string; path: string; meta: string; rows: { t: string; bold?: boolean; dim?: boolean }[]; page: number; nav: boolean }
 
+// Keep the team record distinct from the host's process handle.
+export type AgentTeamChildRecord = Child
+
 declare module 'claude-code' {
   interface PluginState {
     'agent-team': {
@@ -172,7 +175,7 @@ declare module 'claude-code' {
       status: Shaped<StatusView>
       detail: Shaped<string | null>
       others: Shaped<Other[]>
-      children: Shaped<Child[]>
+      children: Shaped<AgentTeamChildRecord[]>
       forwards: Shaped<Forward[]>
       links: Shaped<Link[]>
       bind: Shaped<BindView | null>

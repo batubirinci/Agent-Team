@@ -14,7 +14,10 @@ const str = (x: unknown): string | undefined => {
   return s.trim() ? s : undefined
 }
 // A string cut to n code points (never between the halves of a surrogate pair): the file is model-written, a pane line is not a place for an essay.
-export const clip = (s: string, n: number) => (s.length <= n ? s : Array.from(s).slice(0, n).join(''))
+// At most two UTF-16 units per code point, plus one to detect overflow. Even
+// if the slice ends on a high surrogate, it is outside the kept prefix.
+const prefixPoints = (s: string, n: number) => Array.from(Number.isSafeInteger(n) && n > 0 ? s.slice(0, 2 * n + 1) : s)
+export const clip = (s: string, n: number) => (s.length <= n ? s : prefixPoints(s, n).slice(0, n).join(''))
 const short = (x: unknown, n: number): string | undefined => {
   const s = str(x)?.trim()
   return s && clip(s, n)
@@ -477,7 +480,11 @@ const OTHER_KIND = 120
 const OTHER_TEXT = 400
 const OTHER_OPTION = 60
 const OTHER_DECISIONS = 10
-export const cut = (x: string, n: number) => (Array.from(x).length > n ? `${clip(x, n - 1)}…` : x)
+export const cut = (x: string, n: number) => {
+  if (x.length <= n) return x
+  const points = prefixPoints(x, n)
+  return points.length > n ? `${points.slice(0, n - 1).join('')}…` : x
+}
 
 // One other session from its parsed file, or undefined when it asks nothing. <project>--<id8>.json is "<project> · <id8>",
 // <project>.json is "<project>"; the time is the file's updatedAt, else its mtime (local). `count` and `stuckCount` are of ALL

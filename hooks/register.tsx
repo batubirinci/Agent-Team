@@ -306,8 +306,8 @@ function matches(p: Press, s: Status | undefined) {
     p.option !== undefined && d.options.includes(p.option) && p.line === kararLine(p.id, p.option)
 }
 
-const localPress = (d: Decision, o: string): Press => ({
-  line: kararLine(d.id, o), file: followed.file, revision: d.revision, id: d.id, option: o, push: pushOf(d),
+const localPress = (d: Decision, o: string, file = followed.file): Press => ({
+  line: kararLine(d.id, o), file, revision: d.revision, id: d.id, option: o, push: pushOf(d),
 })
 const mark = (sent: Outbox['sent'], got: Press[]) =>
   got.reduce((acc, g) => (g.id === undefined ? acc : [...acc.filter(([id]) => id !== g.id), [g.id, g.option ?? '', g.revision] as [string, string, string?]]), sent)
@@ -366,25 +366,34 @@ async function submitOut($: EngineInterface) {
   } catch {}
 }
 
-async function press($: EngineInterface, running: Set<string>, p: Press) {
+async function enqueuePress($: EngineInterface, p: Press) {
+  if (ended || !(await modeNow($)).isOn || !matches(p, await current($))) return false
+  let ignored = false
+  await update($, outbox, s => {
+    ignored = p.id !== undefined && s.sent.some(([id, , rev]) => id === p.id && rev === p.revision)
+    if (ignored || (p.id === undefined && s.queue.at(-1)?.line === p.line)) return s
+    return { ...s, queue: [...s.queue.filter(q => p.id === undefined || q.id !== p.id), p] }
+  })
+  return !ignored
+}
+
+type PendingPicks = Set<Promise<boolean>>
+async function press($: EngineInterface, running: Set<string>, p: Press, pending?: PendingPicks) {
+  const queued = enqueuePress($, p)
+  pending?.add(queued)
   try {
-    if (ended || !(await modeNow($)).isOn || !matches(p, await current($))) return
-    let ignored = false
-    await update($, outbox, s => {
-      ignored = p.id !== undefined && s.sent.some(([id, , rev]) => id === p.id && rev === p.revision)
-      if (ignored || (p.id === undefined && s.queue.at(-1)?.line === p.line)) return s
-      return { ...s, queue: [...s.queue.filter(q => p.id === undefined || q.id !== p.id), p] }
-    })
-    if (!ignored && !running.size) await submitOut($)
+    // A tool result can wait for enqueue, never for an idle prompt submission.
+    const ready = pending ? await queued.finally(() => pending.delete(queued)) : await queued
+    if (ready && !running.size) await submitOut($)
   } catch {}
 }
 
 // Terminal selection edits a draft only. A busy box, refusal or exception must
 // never switch channels and submit the selection as if the owner pressed Enter.
-async function pick($: EngineInterface, running: Set<string>, d: Decision, o: string, term: boolean) {
-  if (!canChoose(d)) return
-  const p = localPress(d, o)
-  if (!term) return press($, running, p)
+async function pick($: EngineInterface, d: Decision, o: string, desktop?: { file: string; running: Set<string>; pending: PendingPicks }) {
+  if (!canChoose(d) || (desktop && desktop.file !== followed.file)) return
+  const p = localPress(d, o, desktop?.file)
+  if (desktop) return press($, desktop.running, p, desktop.pending)
   let ok = false
   try {
     const box = await $.prompt.read()
@@ -867,36 +876,40 @@ async function takeReopen($: EngineInterface) {
 // One follow at a time, and every caller waits for the ones before its own: a hook that comes while a follow is carrying the record over (the poll's, a
 // prompt's) reads what it carried, never the reset atoms. `followed.last` moves only once a carry finished; a failed one is tried again by the next call.
 // Never throws: it runs in the poll, in every hook and in a command.
-let following: Promise<void> = Promise.resolve()
+let following = Promise.resolve(true)
 function follow($: EngineInterface) {
   following = following.then(() => followOnce($))
   return following
 }
-async function followOnce($: EngineInterface) {
+// False tells the poll to leave the reset atoms alone until a retry can settle.
+async function followOnce($: EngineInterface): Promise<boolean> {
   const { dir, file, last: was } = followed
-  if (!dir) return
+  if (!dir || !was) return true
   try {
     const id = sessionId(await $.session.id().catch(() => ''))
-    if (!id || id === was || !was) return
+    if (!id) return false
+    if (id === was) return true
     // /clear resets the host atoms. A different id without that reset is not a
     // hand-off. Stop using the prior session until this one starts normally.
     if ((await read($, status)).file) {
       ended = true
       await clearCross($)
       await update($, mode, () => ({ isOn: false, source: 'off' as const }))
-      return
+      return false
     }
     await update($, reopened, () => ({ since: 0, line: false })) // /clear: the owner cleared, nothing was reopened
-    // The path comes back first, record or none: a session that never was a team session has no record, and a /team
-    // before the next poll must not read the reset (empty) path.
-    await refresh($, file)
-    const old = was ? parseRecord(await $.store.get(`session:${was}`), dir) : undefined
-    if (old && old.file === file && owned(old, was)) {
-      await save($, id, old)
-      if (old.mode.isOn) await update($, mode, () => old.mode)
-    }
+    // Do not repopulate status.file until the store work succeeds: the next
+    // follow must still see the host reset if either the read or the save fails.
+    const old = parseRecord(await $.store.get(`session:${was}`), dir)
+    const carry = old && old.file === file && owned(old, was) ? old : undefined
+    if (carry) await save($, id, carry)
+    await refresh($, file) // even a never-team session needs its path before /team
+    if (carry?.mode.isOn) await update($, mode, () => carry.mode)
     followed.last = id
-  } catch {}
+    return true
+  } catch {
+    return false
+  }
 }
 
 // The team mode, read only here: after `follow`, so right after a /clear it is the mode carried over, not the reset atom. A drawing may not write (a
@@ -1051,9 +1064,8 @@ export const register: Register = (on, options) => {
     const poll = async () => {
       // The other files are read after this session's own: the join reads the own tasks as they are now.
       if (file !== followed.file || ended) return
-      // Observe a reset before refresh creates a new status atom.
-      await follow($)
-      if (file !== followed.file || ended) return
+      // A failed hand-off must not look like an unreset session on the next tick.
+      if (!(await follow($)) || file !== followed.file || ended) return
       const done = await Promise.allSettled([refresh($, file)])
       if (scanned !== scanEpoch) {
         seen.clear()
@@ -1107,7 +1119,7 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     stopBeat() // the tick never outlives its session; the poll starts it again where the process goes on (clear, resume)
     ended = e.reason !== 'clear' && e.reason !== 'resume'
-    if (e.reason === 'clear') $.clock.after(SOON_MS, () => follow($))
+    if (e.reason === 'clear') $.clock.after(SOON_MS, async () => { await follow($) })
     return next(e)
   })
 
@@ -1133,6 +1145,7 @@ export const register: Register = (on, options) => {
 
   // Lead turns now running (a set of ids: a queued prompt's turn starts before the old one completes). A role agent's turn is not the Lead's.
   const running = new Set<string>()
+  const pendingPicks: PendingPicks = new Set() // only owner clicks on a desktop decision
   on('turn.start', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId === undefined) {
@@ -1156,7 +1169,7 @@ export const register: Register = (on, options) => {
     }
   })
   // The result of a finished Lead tool call carries pending local presses only. With
-  // nothing pending, team mode off, or a role agent's call, or a deny, core's result is returned as it is; nothing here throws or waits.
+  // nothing pending, team mode off, or a role agent's call, or a deny, core's result is returned as it is.
   on('tool.call', async ($, e, next) => {
     const r = await next(e)
     // A plugin's own `$.session.send` (the pane's forward, a child's report) runs through here as SendMessage: no model reads its result, so nothing is taken out of the outbox for it.
@@ -1164,6 +1177,9 @@ export const register: Register = (on, options) => {
     // The Lead's own start of a task session records its code (§1.2).
     if ((await modeNow($)).isOn) await noteStart($, e as unknown as Record<string, unknown>).catch(() => undefined)
     try {
+      // A local desktop click may still be validating after an in-flight /clear.
+      // Wait for already-started enqueue attempts, then revalidate at delivery.
+      if (pendingPicks.size) await Promise.allSettled([...pendingPicks])
       // Team mode off: never deliver panel presses.
       if (!(await read($, outbox)).queue.length || !(await modeNow($)).isOn) return r
       const got = await take($, true)
@@ -1402,7 +1418,7 @@ export const register: Register = (on, options) => {
                 key={`d-${d.id}-${i}`}
                 label={i === at ? `✓ ${o}` : o}
                 variant={i === Math.max(at, 0) ? 'primary' : 'secondary'}
-                onPress={() => void pick($, running, d, o, false)}
+                onPress={() => void pick($, d, o, { file, running, pending: pendingPicks })}
               />
             ))}
           </Box>
@@ -2018,7 +2034,7 @@ export const register: Register = (on, options) => {
             </Text>
           ))}
 
-        {term && data && data.decisions.length + kidTotal > 0 && termDecisions(ui, data.decisions, data.tasks, (d, o) => void pick($, running, d, o, true), lines, out, kids.map(child => ({ child, title: data.tasks.find(t => t.id === child.task)?.title, fwd })), (c, d, i) => void forward($, c, d, i), active, failedDraft)}
+        {term && data && data.decisions.length + kidTotal > 0 && termDecisions(ui, data.decisions, data.tasks, (d, o) => void pick($, d, o), lines, out, kids.map(child => ({ child, title: data.tasks.find(t => t.id === child.task)?.title, fwd })), (c, d, i) => void forward($, c, d, i), active, failedDraft)}
 
         {term && data && data.tasks.length > 0 && termTasks(ui, sec, showOn, id => void show(id), frame, rows, doneShown, toggleDone)}
 
